@@ -78,7 +78,7 @@ def _ad_type_from_title(title: str) -> str:
 
 @auth_app.command("setup")
 def auth_setup(
-    manual: bool = typer.Option(False, "--manual", help="Paste redirect URL manually (required on Windows/Linux if auto-capture fails)"),
+    manual: bool = typer.Option(False, "--manual", help="Paste redirect URL manually (fallback if auto-capture fails on this platform)"),
 ):
     """One-time browser OAuth flow. Saves refresh token to ~/.config/torium/credentials.json."""
     from torium.auth_setup import main as _run_setup
@@ -205,6 +205,24 @@ def listings_dispose(ad_id: int = typer.Argument(..., help="Listing ID")):
     rprint(f"[green]✓ Listing {ad_id} marked as sold.[/green]")
 
 
+@listings_app.command("pause")
+def listings_pause(ad_id: int = typer.Argument(..., help="Listing ID")):
+    """Hide a listing from search results (piilota hakutuloksista)."""
+    client = get_client()
+    with console.status(f"Hiding {ad_id} from search results..."):
+        client.listings.pause(ad_id)
+    rprint(f"[green]✓ Listing {ad_id} hidden from search results.[/green]")
+
+
+@listings_app.command("resume")
+def listings_resume(ad_id: int = typer.Argument(..., help="Listing ID")):
+    """Un-hide a listing that was hidden with 'pause' (poista piilotus)."""
+    client = get_client()
+    with console.status(f"Resuming {ad_id}..."):
+        client.listings.play(ad_id)
+    rprint(f"[green]✓ Listing {ad_id} is active in search results again.[/green]")
+
+
 @listings_app.command("delete")
 def listings_delete(
     ad_id: int = typer.Argument(..., help="Listing ID"),
@@ -242,10 +260,9 @@ def listings_edit(
     """Edit a listing (price, title, description)."""
     client = get_client()
 
-    with console.status(f"Fetching listing {ad_id}..."):
-        values, etag = client.listings.get_for_edit(ad_id)
-
     if dry_run:
+        with console.status(f"Fetching listing {ad_id}..."):
+            values, etag = client.listings.get_for_edit(ad_id)
         rprint(f"[bold]Current values for {ad_id}[/bold] (ETag: {etag})")
         rprint(f"  title:       {values.get('title', '-')}")
         cur_price = values.get("price", [{}])
@@ -257,26 +274,20 @@ def listings_edit(
         rprint("[red]Specify at least one of --price, --title, --description (or --dry-run to inspect).[/red]")
         raise typer.Exit(1)
 
-    if price is not None:
-        values["price"] = [{"price_amount": str(price)}]
-    if title is not None:
-        values["title"] = title
-    if description is not None:
-        values["description"] = description
+    with console.status(f"Updating listing {ad_id} (submit + publish + verify, may take minutes)..."):
+        try:
+            client.listings.edit(ad_id, price=price, title=title, description=description)
+        except RuntimeError as e:
+            rprint(f"[red]FAILED: {e}[/red]")
+            raise typer.Exit(1)
 
-    with console.status(f"Updating listing {ad_id}..."):
-        result = client.listings.update(ad_id, values, etag)
-
-    new_etag = result.get("etag", "")
-    rprint(f"[green]✓ Listing {ad_id} updated.[/green]")
+    rprint(f"[green]OK — listing {ad_id} updated, published and verified live.[/green]")
     if price is not None:
         rprint(f"  price → {price} €")
     if title is not None:
         rprint(f"  title → {title}")
     if description is not None:
         rprint(f"  description updated")
-    if new_etag:
-        rprint(f"  new ETag: {new_etag}")
 
 
 @listings_app.command("create")

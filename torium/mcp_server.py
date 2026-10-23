@@ -42,6 +42,8 @@ from mcp.server.fastmcp import FastMCP, Image
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 
+from .listings import owner_urn_from_user_id
+
 # ── Module-level state ────────────────────────────────────────────────────────
 # _storage: None in stdio mode; set to Storage instance in HTTP/remote mode.
 # _client_cache: one ToriClient per tori user_id, populated lazily on first tool call.
@@ -198,6 +200,10 @@ def get_listing(ad_id: int) -> str:
 
     ad_id: The listing ID (integer).
 
+    'owner_id' identifies the seller. Two listings with the same owner_id are sold
+    by the same person, so it is what you use to answer "does this seller have other
+    items?" — it is not shown anywhere in the listing text.
+
     The returned 'images' list contains direct image URLs. Use the fetch_image tool
     to load them and inspect with vision when the user asks about anything that might
     be visible in photos — condition, model number, serial number, visible damage,
@@ -229,6 +235,7 @@ def get_listing(ad_id: int) -> str:
         "images": [img["uri"] for img in ad.get("images", [])],
         "disposed": ad.get("disposed", False),
         "edited": meta.get("edited", ""),
+        "owner_id": meta.get("ownerId"),
     }
     return json.dumps(result, ensure_ascii=False)
 
@@ -257,6 +264,31 @@ def dispose_listing(ad_id: int) -> str:
 
 
 @mcp.tool()
+def pause_listing(ad_id: int) -> str:
+    """
+    Hide a listing from search results (piilota hakutuloksista) without marking it
+    sold or deleting it. Reversible with resume_listing. Useful for e.g. taking all
+    active listings off the market temporarily (vacation, restocking).
+
+    ad_id: The listing ID to hide.
+    """
+    _get_client().listings.pause(ad_id)
+    return f"Listing {ad_id} hidden from search results."
+
+
+@mcp.tool()
+def resume_listing(ad_id: int) -> str:
+    """
+    Un-hide a listing that was hidden with pause_listing, putting it back into
+    active search results.
+
+    ad_id: The listing ID to un-hide.
+    """
+    _get_client().listings.play(ad_id)
+    return f"Listing {ad_id} is active in search results again."
+
+
+@mcp.tool()
 def delete_listing(ad_id: int) -> str:
     """
     Permanently delete a listing. This action cannot be undone.
@@ -274,9 +306,9 @@ def republish_listing(ad_id: int) -> str:
     Reactivates an existing listing without re-uploading images or re-entering
     fields — title, description, price and images are kept as-is.
 
-    Use this for listings that have expired (status EXPIRED). For paused listings,
-    edit them or contact Tori support; for sold/disposed listings, this will not
-    revive them.
+    Use this for listings that have expired (status EXPIRED). For hidden/paused
+    listings, use resume_listing instead; for sold/disposed listings, this will
+    not revive them.
 
     ad_id: The listing ID to republish.
     """
@@ -331,10 +363,11 @@ def create_listing(
     image_ids: str = "",
     meetup: bool = True,
     shipping: bool = False,
-    buy_now: bool = False,
+    buy_now: bool = True,
     seller_pays_shipping: bool = False,
     package_size: str = "SMALL",
     city: str = "",
+    shipping_postal_code: str = "",
 ) -> str:
     """
     Create and submit a new free (Basic) listing on Tori.fi.
@@ -343,7 +376,10 @@ def create_listing(
     description: Listing description.
     price:       Price in euros (integer). Use 0 for free items.
     category:    Tori category ID as a string. Use get_create_categories() to find IDs.
-    postal_code: Finnish postal code, e.g. "96100".
+    postal_code: Finnish postal code of where the ITEM is — used for the listing's own
+                 location/search placement. Can differ from the seller's home address
+                 below (e.g. selling something that is physically elsewhere).
+                 e.g. "96100".
     condition:   "1"=Uusi, "2"=Kuin uusi (default), "3"=Hyvä, "4"=Tyydyttävä.
     trade_type:  "1"=Myydään (default), "2"=Ostetaan, "3"=Annetaan.
     image_paths: Comma-separated absolute local file paths. Works only when the MCP
@@ -354,13 +390,18 @@ def create_listing(
                  e.g. "abc123,def456"
     meetup:                Allow buyer pickup / meetup. Default True.
     shipping:              Offer ToriDiili shipping. Default False.
-    buy_now:               Enable Tori "Osta heti" buy-now flow. Default False.
+    buy_now:               Enable Tori "Osta heti" buy-now flow. Default True.
     seller_pays_shipping:  Seller covers shipping cost. Default False.
     package_size:          ToriDiili package size when shipping=True.
                            "SMALL"  → Peruspaketti  (max 4 kg,  40×32×15 cm) [default]
                            "MEDIUM" → Iso paketti   (max 10 kg, 40×32×26 cm)
                            "LARGE"  → Jättipaketti  (max 24 kg, 100×60×60 cm)
-    city:                  Seller city, e.g. "Helsinki". Required when shipping=True.
+    city:                  Seller's home city for ToriDiili shipping. Leave empty to use
+                           the stored home address (HOME_CITY in listings.py) — it stays
+                           constant regardless of postal_code above.
+    shipping_postal_code:  Seller's home postal code for ToriDiili shipping. Leave empty
+                           to use the stored home address (HOME_POSTAL_CODE), decoupled
+                           from postal_code above for the same reason as city.
     """
     paths = [p.strip() for p in image_paths.split(",") if p.strip()] if image_paths else []
 
@@ -392,6 +433,7 @@ def create_listing(
         seller_pays_shipping=seller_pays_shipping,
         package_size=package_size,
         city=(city or None),
+        shipping_postal_code=(shipping_postal_code or None),
     )
     ad_id = result.get("ad_id")
     if result.get("is-completed"):
@@ -408,8 +450,9 @@ def edit_listing(
 ) -> str:
     """
     Edit a listing's price, title, or description. Fetches current values from
-    the adinput service, applies the requested changes, and submits the update.
-    At least one of price/title/description must be provided.
+    the adinput service, applies the requested changes, submits the update,
+    publishes it live, and verifies via read-back that the change actually
+    took effect. At least one of price/title/description must be provided.
 
     ad_id:       The listing ID to update.
     price:       New price in euros. 0 = keep current price.
@@ -420,23 +463,25 @@ def edit_listing(
         return "Error: specify at least one of price, title, or description."
 
     c = _get_client()
-    values, etag = c.listings.get_for_edit(ad_id)
+    try:
+        result = c.listings.edit(
+            ad_id,
+            price=price or None,
+            title=title or None,
+            description=description or None,
+        )
+    except (RuntimeError, ValueError) as e:
+        return f"Error: {e}"
 
     changed = []
     if price:
-        values["price"] = [{"price_amount": str(price)}]
         changed.append(f"price → {price} €")
     if title:
-        values["title"] = title
         changed.append(f"title → {title!r}")
     if description:
-        values["description"] = description
         changed.append("description updated")
-
-    result = c.listings.update(ad_id, values, etag)
-    new_etag = result.get("etag", "")
     summary = ", ".join(changed)
-    return f"Listing {ad_id} updated: {summary}. New ETag: {new_etag}"
+    return f"Listing {ad_id} updated, published and verified live: {summary}."
 
 
 # ── Messaging ─────────────────────────────────────────────────────────────────
@@ -630,6 +675,105 @@ def search_listings(
         })
 
     return json.dumps({"page": page, "count": len(out), "results": out}, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_seller_listings(ad_id: int) -> str:
+    """
+    List the OTHER listings by the same seller as a given ad.
+
+    Takes any ad_id, finds who is selling it (owner_id from the adview), and returns
+    that seller's other active public listings, newest first. Use this to answer
+    "what else is this seller selling?" or "does this seller have more items?".
+
+    ad_id: A listing ID (integer) belonging to the seller you're interested in.
+
+    Returns each listing with id, title, price, location, trade_type and
+    canonical_url. Always use canonical_url as the item link. Each id can be passed
+    to get_listing for full detail or to fetch_image to inspect the photos.
+    """
+    c = _get_client()
+    owner = c.listings.owner(ad_id).get("owner_id")
+    if not owner:
+        return json.dumps(
+            {"error": "Could not determine the seller (owner_id) for this ad.", "ad_id": ad_id},
+            ensure_ascii=False,
+        )
+    docs = c.listings.seller_ads(owner)
+    out = []
+    for doc in docs:
+        price = doc.get("price", {})
+        out.append({
+            "id": doc.get("ad_id") or doc.get("id"),
+            "title": doc.get("heading", ""),
+            "price": price.get("amount"),
+            "currency": price.get("currency_code", "EUR"),
+            "location": doc.get("location", ""),
+            "trade_type": doc.get("trade_type", ""),
+            "labels": [l["text"] for l in doc.get("labels", [])],
+            "url": doc.get("canonical_url", ""),
+            "flags": doc.get("flags", []),
+        })
+    return json.dumps(
+        {"owner_id": owner, "count": len(out), "listings": out}, ensure_ascii=False
+    )
+
+
+@mcp.tool()
+def get_seller_feedback(ad_id: Optional[int] = None, user_id: Optional[int] = None) -> str:
+    """
+    Get the buyer/seller feedback (reviews) left for a Tori.fi user.
+
+    Pass EITHER an ad_id (any listing belonging to the seller you're interested
+    in — the owner is resolved from its adview) OR a user_id directly (the
+    numeric id from a tori.fi/profile/... URL's userId param, e.g.
+    "https://www.tori.fi/profile/reviews?userId=919018516" → user_id=919018516).
+    user_id skips the adview lookup and is preferred when you already have it.
+
+    Use this to answer "what feedback has this seller gotten?" or "is this
+    seller trustworthy?".
+
+    Returns each review with the reviewer's name, their role in that trade
+    (BUYER/SELLER — i.e. whether they bought from or sold to this person), the
+    review text (may be null — a star-only review with no comment), a 0-1 score,
+    the date given, and the reviewer's own overall_score/review_count (their
+    own reputation as a signal of how established that reviewer is — NOT the
+    seller's own aggregate score, which this endpoint doesn't expose directly).
+    """
+    c = _get_client()
+    if user_id is not None:
+        owner_id, owner_urn = user_id, owner_urn_from_user_id(user_id)
+    elif ad_id is not None:
+        owner = c.listings.owner(ad_id)
+        owner_id, owner_urn = owner.get("owner_id"), owner.get("owner_urn")
+    else:
+        return json.dumps(
+            {"error": "Pass either ad_id or user_id."}, ensure_ascii=False
+        )
+    if not owner_urn:
+        return json.dumps(
+            {"error": "Could not determine the seller (owner_urn) for this ad.", "ad_id": ad_id},
+            ensure_ascii=False,
+        )
+    entries = c.listings.feedback(owner_urn)
+    out = []
+    for entry in entries:
+        fb = entry.get("feedback") or {}
+        out.append({
+            "reviewer_name": entry.get("name", ""),
+            "role": entry.get("role", ""),
+            "text": fb.get("textReview"),
+            "score": fb.get("score"),
+            "given_at": fb.get("givenAt"),
+            "reply": fb.get("reply"),
+            "verified": entry.get("verified"),
+            "reviewer_overall_score": entry.get("overallScore"),
+            "reviewer_review_count": entry.get("numberOfReceivedFeedbacks"),
+        })
+    return json.dumps(
+        {"owner_id": owner_id, "count": len(out), "feedback": out},
+        ensure_ascii=False,
+    )
 
 
 @mcp.tool()

@@ -55,9 +55,9 @@ This places `torium-mcp` (and `torium`) on your PATH globally.
 torium auth setup
 ```
 
-Opens a browser for OAuth login. On macOS and Linux the redirect is captured automatically (Linux registers a temporary `.desktop` URL handler via `xdg-mime`).
+Opens a browser for OAuth login. On macOS, Linux and Windows the redirect is captured automatically (Linux registers a temporary `.desktop` URL handler via `xdg-mime`; Windows registers a temporary protocol handler in `HKEY_CURRENT_USER\Software\Classes`, no admin rights needed).
 
-On Windows, after login the browser will show an infinite loading spinner or a "can't open" error. Open the browser's developer tools (F12) → Console, find the failed redirect URL starting with `fi.tori.www...`, right-click it to copy the link address, and paste it into the terminal. **Do this quickly. The code in the URL expires in 30-60 seconds.**
+If auto-capture fails on your setup (e.g. a locked-down environment where registry/`.desktop` writes aren't allowed), run `torium auth setup --manual` instead: after login the browser will show an infinite loading spinner or a "can't open" error. Open the browser's developer tools (F12) → Console, find the failed redirect URL starting with `fi.tori.www...`, right-click it to copy the link address, and paste it into the terminal. **Do this quickly. The code in the URL expires in 30-60 seconds.**
 
 Credentials will be saved to `~/.config/torium/credentials.json`. Alternatively, set `TORI_REFRESH_TOKEN` in your environment. The MCP server will use it directly, no credentials file needed.
 
@@ -136,6 +136,8 @@ torium listings --facet ALL          # ACTIVE | EXPIRED | DRAFT | DISPOSED | ALL
 torium listings --limit 200          # auto-paginate beyond default 50
 torium listings stats <id>           # clicks, messages, favorites
 torium listings dispose <id>         # mark as sold (merkitse myydyksi)
+torium listings pause <id>           # hide from search results (piilota hakutuloksista)
+torium listings resume <id>          # un-hide (poista piilotus)
 torium listings delete <id>          # permanently delete (asks for confirmation)
 torium listings delete <id> --yes    # skip confirmation
 torium listings republish <id>       # republish an expired listing as Basic (free)
@@ -202,11 +204,15 @@ See [Local install (MCP and CLI)](#local-install-mcp-and-cli) above for setup. T
 | --------------------- | ---------------------------------------------------------------------------- |
 | `list_my_listings`    | Own listings, optional `facet` filter; returns all (auto-paginated)          |
 | `search_my_listings`  | Own listings with full detail; returns all (auto-paginated)                  |
-| `get_listing`         | Full detail of any listing: title, description, price, extras, image URLs    |
+| `get_listing`         | Full detail of any listing: title, description, price, extras, image URLs, `owner_id` |
+| `get_seller_listings` | Other listings by the same seller as a given ad (via `owner_id`)             |
+| `get_seller_feedback` | Buyer/seller reviews received by the seller of a given ad                    |
 | `get_listing_stats`   | Clicks / messages / favorites for a listing                                  |
 | `get_create_categories` | Find category IDs by Finnish keyword (for create_listing)                  |
 | `create_listing`      | Create and submit a new free listing, with optional ToriDiili shipping        |
 | `dispose_listing`     | Mark a listing as sold                                                       |
+| `pause_listing`       | Hide a listing from search results without disposing/deleting it (reversible) |
+| `resume_listing`      | Un-hide a listing that was hidden with `pause_listing`                       |
 | `delete_listing`      | Permanently delete a listing                                                 |
 | `republish_listing`   | Republish an expired listing as Basic (free)                                 |
 | `edit_listing`        | Edit price, title, or description of a listing                               |
@@ -241,6 +247,16 @@ Default is `"SMALL"` (Peruspaketti). The seller's name, phone and address are ta
 account profile server-side, so only `city` + `postal_code` need to be supplied. Other delivery
 options: `meetup` (buyer pickup, default on), `buy_now` ("Osta heti"), and `seller_pays_shipping`.
 
+**Shipping origin vs. item location:** `create()`'s `postal_code` argument places the *listing*
+in search results (where the item physically is) and can be a different town than the seller.
+The ToriDiili shipping origin (`shippingInfo.city`/`postalCode` — where packages are actually
+picked up) is a separate pair of arguments, `city` / `shipping_postal_code`, and defaults to the
+`TORI_HOME_CITY` / `TORI_HOME_POSTAL_CODE` environment variables so it always stays the seller's
+real address regardless of where a given item is being sold from — set them once in your own
+shell profile (never commit them; this is a public repo). Without them set, `shipping=True`
+requires passing `city`/`shipping_postal_code` explicitly on every call. Override either one
+explicitly if a shipment should originate somewhere else for one listing.
+
 ### Image inspection and display
 
 Claude Desktop's `web_fetch` cannot load URLs that originate from MCP tool responses (a prompt-injection security restriction). Both image tools work around this by fetching server-side.
@@ -269,16 +285,20 @@ listings = client.listings.search(facet="ACTIVE")
 client.listings.dispose(12345)
 client.listings.delete(12345)
 stats = client.listings.stats(12345)
+client.listings.owner(12345)                 # {"owner_id": 796756958, "owner_urn": "sdrn:..."}
+client.listings.seller_ads(796756958)        # that seller's other public listings (docs list)
 client.listings.create("Title", "Desc", price=10, category="193", postal_code="96100")
 client.listings.create("Title", "Desc", price=10, category="193", postal_code="96100",
                        shipping=True, package_size="MEDIUM", city="Helsinki")  # offer ToriDiili shipping
 client.listings.set_delivery(12345, shipping=True, package_size="LARGE",
                              city="Helsinki", postal_code="00100")  # change delivery options
 client.listings.republish(12345)             # republish an expired listing
-client.listings.set_price(12345, 7)          # change price directly
-values, etag = client.listings.get_for_edit(12345)  # fetch for editing
-values["title"] = "New title"
-client.listings.update(12345, values, etag)  # submit full update
+client.listings.set_price(12345, 7)          # change price (publishes + verifies)
+client.listings.edit(12345, title="New title", description="...")
+# edit() runs the full flow: update draft revision → publish → read-back
+# verification. Raises RuntimeError if the change did not go live.
+# NOTE: get_for_edit()/update() alone only store a draft revision — the live
+# ad does NOT change without the publish step. Use edit() instead.
 
 # Messaging
 convs = client.messaging.list_conversations()

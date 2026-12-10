@@ -38,7 +38,9 @@ class FakeClient:
                 "price": [{"price_amount": "75"}],
             }
             return {"ad": {"values": values}}, 'W/"1045902423"'
-        return {}, ""  # productcontext
+        return {"choices": [
+            {"name": "Basic", "price": 0, "specification-urn": "urn:product:package-specification:155407258"},
+        ]}, ""  # productcontext
 
     def adinput_put(self, path, json_body, etag):
         self.calls.append(("adinput_put", path, json_body, etag))
@@ -70,6 +72,11 @@ class EditFlowTest(unittest.TestCase):
         post_paths = client.paths("adinput_post")
         self.assertEqual(put_paths, ["/adinput/ad/recommerce/12265237/update"])
         self.assertEqual(post_paths, ["/adinput/order/choices/12265237"])
+        publish_call = next(c for c in client.calls if c[0] == "adinput_post")
+        self.assertEqual(
+            publish_call[2],
+            b"choices=urn%3Aproduct%3Apackage-specification%3A155407258",
+        )
         # productcontext must be fetched between update and publish
         self.assertTrue(
             any("productcontext" in p for p in client.paths("adinput_get")),

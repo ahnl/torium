@@ -57,6 +57,18 @@ def _image_dimensions(data: bytes) -> tuple[int, int]:
     return 0, 0
 
 
+def _basic_choice_body(context: dict) -> bytes:
+    """Form body that picks the free Basic package from a productcontext response.
+
+    Tori changed the Basic package id (it used to be ...:10), so read it from
+    the offered choices instead of hardcoding it. Refuses anything that costs money.
+    """
+    for choice in context.get("choices") or []:
+        if choice.get("name") == "Basic" and choice.get("price") == 0 and choice.get("specification-urn"):
+            return b"choices=" + urllib.parse.quote(choice["specification-urn"], safe="").encode()
+    raise RuntimeError("No free Basic package offered for this listing; not publishing.")
+
+
 class ListingsAPI:
     def __init__(self, client: "ToriClient"):
         self._c = client
@@ -420,12 +432,12 @@ class ListingsAPI:
         # publishing without it may cause the listing to stay stuck in review.
         # adRevision = numeric part of the W/"..." weak etag.
         ad_revision = re.sub(r'\D', '', fresh_etag) or fresh_etag
-        self._c.adinput_get(
+        context, _ = self._c.adinput_get(
             f"/adinput/product/recommerce/{ad_id}/productcontext?adRevision={ad_revision}"
         )
 
         # Step 3: publish as Basic (free)
-        body = b"choices=urn%3Aproduct%3Apackage-specification%3A10"
+        body = _basic_choice_body(context)
         publish_result, _, _ = self._c.adinput_post(
             f"/adinput/order/choices/{ad_id}",
             body=body,
@@ -451,7 +463,12 @@ class ListingsAPI:
 
         Returns the publish response: {"order-id": ..., "is-completed": True, ...}
         """
-        body = b"choices=urn%3Aproduct%3Apackage-specification%3A10"
+        _, etag = self._c.adinput_get(f"/adinput/ad/withModel/{ad_id}")
+        ad_revision = re.sub(r'\D', '', etag) or etag
+        context, _ = self._c.adinput_get(
+            f"/adinput/product/recommerce/{ad_id}/productcontext?adRevision={ad_revision}"
+        )
+        body = _basic_choice_body(context)
         result, _, _ = self._c.adinput_post(
             f"/adinput/order/choices/{ad_id}",
             body=body,

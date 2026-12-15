@@ -33,6 +33,14 @@ class FakeClient:
 
     def adinput_get(self, path):
         self.calls.append(("adinput_get", path))
+        if "/productcontext?" in path:
+            return {
+                "choices": [{
+                    "name": "Basic",
+                    "price": 0,
+                    "specification-urn": "urn:product:package-specification:1114",
+                }],
+            }, 'W/"2"'
         return {}, 'W/"2"'
 
     def adinput_put(self, path, json_body, etag):

@@ -78,7 +78,7 @@ def _ad_type_from_title(title: str) -> str:
 
 @auth_app.command("setup")
 def auth_setup(
-    manual: bool = typer.Option(False, "--manual", help="Paste redirect URL manually (required on Windows/Linux if auto-capture fails)"),
+    manual: bool = typer.Option(False, "--manual", help="Paste redirect URL manually (fallback if auto-capture fails on this platform)"),
 ):
     """One-time browser OAuth flow. Saves refresh token to ~/.config/torium/credentials.json."""
     from torium.auth_setup import main as _run_setup
@@ -203,6 +203,24 @@ def listings_dispose(ad_id: int = typer.Argument(..., help="Listing ID")):
     with console.status(f"Marking {ad_id} as sold..."):
         client.listings.dispose(ad_id)
     rprint(f"[green]✓ Listing {ad_id} marked as sold.[/green]")
+
+
+@listings_app.command("pause")
+def listings_pause(ad_id: int = typer.Argument(..., help="Listing ID")):
+    """Hide a listing from search results (piilota hakutuloksista)."""
+    client = get_client()
+    with console.status(f"Hiding {ad_id} from search results..."):
+        client.listings.pause(ad_id)
+    rprint(f"[green]✓ Listing {ad_id} hidden from search results.[/green]")
+
+
+@listings_app.command("resume")
+def listings_resume(ad_id: int = typer.Argument(..., help="Listing ID")):
+    """Un-hide a listing that was hidden with 'pause' (poista piilotus)."""
+    client = get_client()
+    with console.status(f"Resuming {ad_id}..."):
+        client.listings.play(ad_id)
+    rprint(f"[green]✓ Listing {ad_id} is active in search results again.[/green]")
 
 
 @listings_app.command("delete")

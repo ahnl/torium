@@ -15,7 +15,9 @@ For first-time setup (browser OAuth flow), run: python auth_setup.py
 import json
 import os
 import threading
-from typing import Callable, Optional, Tuple
+import time
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional, Tuple
 
 import requests
 
@@ -25,6 +27,10 @@ CLIENT_ID = "6079834b9b0b741812e7e91f"
 SPID_SERVER_CLIENT_ID = "650421cf50eeae31ecd2a2d3"
 REDIRECT_URI = f"fi.tori.www.{CLIENT_ID}://login"
 CREDENTIALS_PATH = os.path.expanduser("~/.config/torium/credentials.json")
+
+# A refresh makes three requests, so waiting for the lock must outlast all three.
+_REQUEST_TIMEOUT = 30
+_LOCK_TIMEOUT = 120
 
 
 def load_credentials() -> dict:
@@ -48,14 +54,54 @@ def save_credentials(refresh_token: str, user_id: Optional[int] = None) -> None:
         json.dump(data, f, indent=2)
 
 
-def get_tori_token(refresh_token: str) -> Tuple[str, str, int]:
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def _credentials_lock() -> Iterator[None]:
+    """
+    Allow one process at a time to rotate the token in the credentials file.
+
+    The OS drops the lock when the file is closed or the process dies, so a
+    leftover .lock file never blocks anyone.
+    """
+    os.makedirs(os.path.dirname(CREDENTIALS_PATH), exist_ok=True)
+    fd = os.open(CREDENTIALS_PATH + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Another torium process has been refreshing the login for too long."
+                )
+            time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def get_tori_token(
+    refresh_token: str,
+    on_rotated: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, str, int]:
     """
     Exchange a Schibsted refresh token for a tori Bearer token.
 
     Returns:
         (bearer_token, new_refresh_token, user_id)
 
-    The refresh token rotates on each call — save the new one.
+    The refresh token rotates on each call — save the new one. on_rotated gets it
+    as soon as it exists, so it is not lost if a later step fails.
     Bearer is valid ~1h; refresh token is valid ~1 year.
     """
     # Step 1: Schibsted token refresh
@@ -67,16 +113,20 @@ def get_tori_token(refresh_token: str) -> Tuple[str, str, int]:
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
         },
+        timeout=_REQUEST_TIMEOUT,
     )
     r1.raise_for_status()
     access_token = r1.json()["access_token"]
     new_refresh = r1.json()["refresh_token"]
+    if on_rotated is not None:
+        on_rotated(new_refresh)
 
     # Step 2: exchange access token for one-time spidCode
     r2 = requests.post(
         "https://login.vend.fi/api/2/oauth/exchange",
         headers={"Authorization": f"Bearer {access_token}"},
         data={"clientId": SPID_SERVER_CLIENT_ID, "type": "code"},
+        timeout=_REQUEST_TIMEOUT,
     )
     r2.raise_for_status()
     spid_code = r2.json()["data"]["code"]
@@ -92,6 +142,7 @@ def get_tori_token(refresh_token: str) -> Tuple[str, str, int]:
             "user-agent": "ToriApp_iOS/26.16.0-26903",
         },
         data=body,
+        timeout=_REQUEST_TIMEOUT,
     )
     r3.raise_for_status()
     data = r3.json()
@@ -115,6 +166,8 @@ class ToriAuth:
         save_on_refresh: bool = True,
         on_refresh: Optional[Callable[[str, int], None]] = None,
     ):
+        # Other processes rotate the token in the file too; an env token is ours alone.
+        self._shares_file = refresh_token is None and not os.environ.get("TORI_REFRESH_TOKEN")
         if refresh_token is None:
             creds = load_credentials()
             refresh_token = creds["refresh_token"]
@@ -141,11 +194,23 @@ class ToriAuth:
         return self._bearer  # type: ignore[return-value]
 
     def _do_refresh(self) -> None:
-        bearer, new_refresh, user_id = get_tori_token(self._refresh_token)
+        if self._shares_file:
+            with _credentials_lock():
+                self._refresh_token = load_credentials()["refresh_token"]
+                self._rotate()
+        else:
+            self._rotate()
+
+    def _rotate(self) -> None:
+        bearer, new_refresh, user_id = get_tori_token(self._refresh_token, self._keep_rotated)
         self._bearer = bearer
-        self._refresh_token = new_refresh
         self.user_id = user_id
         if self._save_on_refresh:
             save_credentials(new_refresh, user_id)
         if self._on_refresh is not None:
             self._on_refresh(new_refresh, user_id)
+
+    def _keep_rotated(self, new_refresh: str) -> None:
+        self._refresh_token = new_refresh
+        if self._save_on_refresh:
+            save_credentials(new_refresh, self.user_id)
